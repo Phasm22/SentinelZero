@@ -25,7 +25,6 @@
     {"name": "Ubuntu Server", "ip": "192.168.71.30", "type": "ping"},
     {"name": "Home Net DNS", "ip": "192.168.71.25", "type": "ping"},
     {"name": "Backup Home DNS", "ip": "192.168.71.30", "type": "ping"},
-    {"name": "Code Server (code-server.prox)", "ip": "172.16.0.106", "type": "ping"},
     {"name": "VPN to Home Network", "ip": "192.168.71.40", "type": "ping"},
     {"name": "Main Lab Windows VM (winvm.prox)", "ip": "172.16.0.100", "type": "ping"}
   ]
