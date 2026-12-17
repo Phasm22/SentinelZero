@@ -1,7 +1,9 @@
 """Deterministic network health monitoring service."""
 import json
 import os
+import random
 import socket
+import struct
 import threading
 import time
 from datetime import datetime
@@ -12,6 +14,23 @@ import requests
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_CONFIG_PATH = _BACKEND_ROOT / "whatsup_config.json"
+
+DEFAULT_DNS_QUERY = 'google.com'
+_DNS_RCODES = {0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED'}
+
+
+def _dns_question(qname: str, qtype: int = 1):
+    """A minimal DNS query packet (recursion desired) and its transaction id."""
+    query_id = random.randint(0, 0xFFFF)
+    header = struct.pack('>HHHHHH', query_id, 0x0100, 1, 0, 0, 0)
+    labels = b''
+    for label in qname.strip('.').split('.'):
+        raw = label.encode('ascii')
+        if not 0 < len(raw) < 64:
+            raise ValueError(f'bad DNS label in {qname!r}')
+        labels += bytes([len(raw)]) + raw
+    return query_id, header + labels + b'\x00' + struct.pack('>HH', qtype, 1)
+
 
 DEFAULT_CONNECTIVITY_PORTS = (22, 80, 443, 53, 3389, 8080, 8443)
 DEFAULT_MONITOR_INTERVAL = 30
@@ -102,6 +121,56 @@ class NetworkProbe:
                 'error': str(exc),
             }
 
+    def dns_query(self, host, qname: str = DEFAULT_DNS_QUERY, port: int = 53, timeout: float = 1.0):
+        """Ask a resolver a real question and require an answer.
+
+        A TCP connect to :53 is not the same check: a resolver in dnsmasq's
+        local-service mode accepts the connection and then ignores queries from
+        other subnets, which is how a dead secondary resolver kept looking
+        healthy. Failure here means it did not answer, not that it was offline.
+        """
+        try:
+            query_id, packet = _dns_question(qname)
+        except ValueError as exc:
+            return {'success': False, 'method': f'dns:{port}', 'response_time': None,
+                    'rcode': None, 'answers': 0, 'error': str(exc)}
+        started = time.perf_counter()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.sendto(packet, (host, port))
+                data, _ = sock.recvfrom(1232)
+        except OSError as exc:
+            return {'success': False, 'method': f'dns:{port}', 'response_time': None,
+                    'rcode': None, 'answers': 0, 'error': str(exc)}
+        elapsed = round((time.perf_counter() - started) * 1000, 2)
+        if len(data) < 12:
+            return {'success': False, 'method': f'dns:{port}', 'response_time': elapsed,
+                    'rcode': None, 'answers': 0, 'error': 'short DNS response'}
+        response_id, flags, _questions, answers = struct.unpack('>HHHH', data[:8])
+        rcode_num = flags & 0x0F
+        rcode = _DNS_RCODES.get(rcode_num, f'RCODE{rcode_num}')
+        truncated = bool(flags & 0x0200)
+        if response_id != query_id:
+            error = 'DNS transaction id mismatch'
+        elif not flags & 0x8000:
+            error = 'not a DNS response'
+        elif rcode_num != 0:
+            error = f'DNS {rcode} for {qname}'
+        elif answers == 0 and not truncated:
+            error = f'DNS NOERROR but no answer for {qname}'
+        else:
+            error = None
+        return {
+            'success': error is None,
+            'method': f'dns:{port}',
+            'response_time': elapsed,
+            'rcode': rcode,
+            'answers': answers,
+            'query': qname,
+            'error': error,
+        }
+
     def resolve(self, host: str):
         try:
             return socket.gethostbyname(host)
@@ -178,6 +247,11 @@ class WhatsUpMonitor:
             self._last_snapshot = snapshot
         return snapshot
 
+    def get_cached_snapshot(self):
+        """Read the existing snapshot without ever starting network probes."""
+        with self._lock:
+            return self._last_snapshot
+
     def get_snapshot(self, refresh=False):
         with self._lock:
             if self._last_snapshot is not None and not refresh:
@@ -238,6 +312,13 @@ class WhatsUpMonitor:
                     use_https=(service_type == 'https'),
                     timeout=2.0,
                 )
+            elif target_ip and service_type == 'dns':
+                service_info = self.probe.dns_query(
+                    target_ip,
+                    qname=service.get('query') or DEFAULT_DNS_QUERY,
+                    port=port or 53,
+                    timeout=1.0,
+                )
             elif target_ip:
                 service_info = self.probe.tcp_connect(target_ip, port, timeout=1.0)
             else:
@@ -285,6 +366,13 @@ class WhatsUpMonitor:
                     path=infra.get('path', '/'),
                     use_https=(infra_type == 'https'),
                     timeout=2.0,
+                )
+            elif infra_type == 'dns':
+                probe_result = self.probe.dns_query(
+                    infra['ip'],
+                    qname=infra.get('query') or DEFAULT_DNS_QUERY,
+                    port=port or 53,
+                    timeout=1.0,
                 )
             elif port:
                 probe_result = self.probe.tcp_connect(infra['ip'], port, timeout=1.0)

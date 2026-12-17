@@ -33,6 +33,7 @@ collectors:
   connections: true
   auth: true
   services: true
+  containers: true  # docker ps -a; reports [] where docker is absent
   proxmox: false    # set true on role: proxmox-node hosts
 
 # Path to auth log (distro-specific)

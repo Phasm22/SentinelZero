@@ -150,3 +150,46 @@ def test_scheduled_prune_runs_in_app_context_and_is_serializable(app):
     scheduled = run_in_thread(sensor_service.scheduled_prune_old_telemetry)
     assert 'error' not in scheduled, scheduled.get('error')
     assert scheduled['value'] == 1
+
+
+def test_down_and_flapping_containers_reach_the_signal_context(app):
+    with app.app_context():
+        db.session.add(SensorAgent(agent_id='tj-server', hostname='tj-server'))
+        db.session.add(SensorTelemetry(
+            agent_id='tj-server',
+            collected_at=datetime.utcnow(),
+            collectors_json=json.dumps({'containers': [
+                {'name': 'pihole-backup', 'state': 'exited', 'status': 'Exited (0) 3 days ago',
+                 'exit_code': 0, 'finished_at': '2026-12-14T02:11:00Z', 'restart_count': 0},
+                {'name': 'homebridge', 'state': 'running', 'status': 'Up 2 days', 'restart_count': 7},
+                {'name': 'plex', 'state': 'running', 'status': 'Up 9 days', 'restart_count': 0},
+            ]}),
+        ))
+        db.session.commit()
+
+        containers = sensor_service.get_containers(db, 'tj-server')
+        assert len(containers) == 3
+
+        down = sensor_service.get_down_containers(db, 'tj-server')
+        assert [c['name'] for c in down] == ['pihole-backup']
+        assert down[0]['finished_at'] == '2026-12-14T02:11:00Z'
+
+        ctx = sensor_service.get_endpoint_security_context(db, 'tj-server')
+        assert ctx['containers_not_running'][0]['name'] == 'pihole-backup'
+        assert ctx['containers_restarting'] == [{'name': 'homebridge', 'restart_count': 7}]
+
+
+def test_container_signals_are_absent_on_a_host_without_docker(app):
+    with app.app_context():
+        db.session.add(SensorAgent(agent_id='opsbox', hostname='opsbox'))
+        db.session.add(SensorTelemetry(
+            agent_id='opsbox',
+            collected_at=datetime.utcnow(),
+            collectors_json=json.dumps({'containers': [], 'services': []}),
+        ))
+        db.session.commit()
+
+        assert sensor_service.get_containers(db, 'opsbox') == []
+        ctx = sensor_service.get_endpoint_security_context(db, 'opsbox')
+        assert 'containers_not_running' not in ctx
+        assert 'containers_restarting' not in ctx

@@ -23,8 +23,8 @@
     {"name": "Proxmox Cluster (yang.prox)", "ip": "172.16.0.12", "type": "ping"},
     {"name": "Homebridge", "ip": "192.168.68.79", "type": "ping"},
     {"name": "Ubuntu Server", "ip": "192.168.71.30", "type": "ping"},
-    {"name": "Home Net DNS", "ip": "192.168.71.25", "type": "ping"},
-    {"name": "Backup Home DNS", "ip": "192.168.71.30", "type": "ping"},
+    {"name": "Home Net DNS", "ip": "192.168.71.25", "port": 53, "type": "dns", "query": "google.com"},
+    {"name": "Backup Home DNS", "ip": "192.168.71.30", "port": 53, "type": "dns", "query": "google.com"},
     {"name": "VPN to Home Network", "ip": "192.168.71.40", "type": "ping"},
     {"name": "Main Lab Windows VM (winvm.prox)", "ip": "172.16.0.100", "type": "ping"}
   ]
