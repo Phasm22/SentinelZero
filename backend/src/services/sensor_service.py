@@ -206,6 +206,24 @@ def get_failed_services(db, agent_id, anchor_ts=None, minutes=120) -> List[dict]
     ]
 
 
+def get_containers(db, agent_id, anchor_ts=None, minutes=120) -> List[dict]:
+    """Docker containers from the telemetry row closest to the anchor, running or not."""
+    row = _closest_row(_rows_for(db, agent_id, anchor_ts, minutes), anchor_ts)
+    if not row:
+        return []
+    return [c for c in (_loads(row.collectors_json).get('containers') or []) if isinstance(c, dict)]
+
+
+def get_down_containers(db, agent_id, anchor_ts=None, minutes=120) -> List[dict]:
+    """Containers that exist but are not running — the "when did it stop" case.
+
+    A container stopped on purpose looks the same as one that died, so the exit
+    code and finished_at come along and the caller decides; nothing here calls a
+    stopped container a fault.
+    """
+    return [c for c in get_containers(db, agent_id, anchor_ts, minutes) if c.get('state') != 'running']
+
+
 def get_connections_at(db, agent_id, anchor_ts=None, minutes=120, cap=60) -> dict:
     """ESTABLISHED + LISTEN connections from the row closest to the anchor."""
     row = _closest_row(_rows_for(db, agent_id, anchor_ts, minutes), anchor_ts)
@@ -232,7 +250,7 @@ def get_proxmox_context(db, agent_id, anchor_ts=None, minutes=120) -> dict:
 
 
 def get_endpoint_security_context(db, agent_id, anchor_ts=None, minutes=120) -> dict:
-    """Compact security signals (auth failures, failed services, proxmox) for
+    """Compact security signals (auth failures, failed services, containers, proxmox) for
     pre-enrichment — attached to insights so the LLM sees them without a tool call."""
     ctx: dict = {}
     auth = get_auth_events(db, agent_id, anchor_ts, minutes)
@@ -248,6 +266,16 @@ def get_endpoint_security_context(db, agent_id, anchor_ts=None, minutes=120) -> 
     failed_services = get_failed_services(db, agent_id, anchor_ts, minutes)
     if failed_services:
         ctx['failed_services'] = [s.get('name') for s in failed_services][:12]
+    down = get_down_containers(db, agent_id, anchor_ts, minutes)
+    if down:
+        ctx['containers_not_running'] = [
+            {'name': c.get('name'), 'status': c.get('status'), 'exit_code': c.get('exit_code'),
+             'finished_at': c.get('finished_at'), 'restart_count': c.get('restart_count')}
+            for c in down[:8]
+        ]
+    flapping = [c for c in get_containers(db, agent_id, anchor_ts, minutes) if (c.get('restart_count') or 0) >= 5]
+    if flapping:
+        ctx['containers_restarting'] = [{'name': c.get('name'), 'restart_count': c.get('restart_count')} for c in flapping[:8]]
     pmx = get_proxmox_context(db, agent_id, anchor_ts, minutes)
     if pmx:
         ctx['proxmox'] = {
@@ -275,6 +303,35 @@ def _vacuum_enabled() -> bool:
     return os.environ.get('SENTINEL_VACUUM_AFTER_PRUNE', '1').strip().lower() not in (
         '0', 'false', 'no',
     )
+
+
+# APScheduler runs jobs on bare worker threads with no Flask app context, and the
+# persistent SQLAlchemy job store saves jobs by import path, so closures cannot be
+# registered. These module-level entry points push the bound app's context.
+_BOUND_APP = None
+
+
+def bind_app(app) -> None:
+    """Record the Flask app that scheduled jobs should run under (called by create_app)."""
+    global _BOUND_APP
+    _BOUND_APP = app
+
+
+def _run_in_app_context(fn, *args, **kwargs):
+    if _BOUND_APP is None:
+        raise RuntimeError("sensor_service.bind_app() was not called before scheduling")
+    with _BOUND_APP.app_context():
+        return fn(*args, **kwargs)
+
+
+def scheduled_prune_old_telemetry() -> int:
+    """APScheduler entry point for prune_old_telemetry."""
+    return _run_in_app_context(prune_old_telemetry)
+
+
+def scheduled_vacuum_database() -> None:
+    """APScheduler entry point for vacuum_database."""
+    return _run_in_app_context(vacuum_database)
 
 
 def vacuum_database() -> None:
@@ -354,9 +411,13 @@ def get_network_sensor_context(db, host_ip: str) -> dict:
         if isinstance(alerts, dict):
             alerts = alerts.get("engaged", alerts.get("items", []))
         ctx["alerted_flows"] = alerts[:5]
+        active_hosts = ntop.get("active_hosts") or []
+        if isinstance(active_hosts, dict):
+            active_hosts = active_hosts.get("flagged") or active_hosts.get("hosts") or []
         flagged = [
-            h for h in (ntop.get("active_hosts") or [])
-            if h.get("ip") == host_ip or str(h.get("ip", "")).startswith(host_ip)
+            h for h in active_hosts
+            if isinstance(h, dict)
+            and (h.get("ip") == host_ip or str(h.get("ip", "")).startswith(host_ip))
         ]
         if flagged:
             ctx["host_flow_score"] = flagged[:3]
