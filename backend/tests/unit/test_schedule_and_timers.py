@@ -100,3 +100,30 @@ def test_hunter_timer_patch_enable():
 def test_hunter_timer_unknown():
     result = hunter_timers.patch_timer('nope', {'enabled': True})
     assert result['status'] == 'error'
+
+
+def test_register_nmap_jobs_works_with_real_persistent_scheduler(tmp_path):
+    """The nmap job wrapper is a closure; the pickling SQLAlchemy default jobstore
+    rejected it, so no schedule ever registered (nextRunTime null). Use a real
+    scheduler configured like init_scheduler, not a fake that skips serialization."""
+    from flask import Flask
+    from src.config import scheduler as scheduler_config
+
+    scheduler = scheduler_config.init_scheduler(jobs_db_path=str(tmp_path / "jobs.sqlite"))
+    try:
+        app = Flask(__name__)
+        app.extensions["scan_runtime"] = object()
+        jobs = schedule_service.migrate_legacy_settings([{
+            "id": "nightly", "enabled": True, "scanType": "Full TCP",
+            "targetNetwork": "172.16.0.0/22", "minute": "0", "hour": "3",
+        }])
+        assert schedule_service.register_nmap_jobs(scheduler, app, None, jobs) == 1
+        enriched = schedule_service.enrich_jobs_with_next_run(scheduler, jobs)
+        assert enriched[0]["nextRunTime"] is not None
+        assert "T03:00:00" in enriched[0]["nextRunTime"]
+
+        # Re-registering (the POST route, or a restart's hydrate) replaces, not duplicates.
+        assert schedule_service.register_nmap_jobs(scheduler, app, None, jobs) == 1
+        assert [j.id for j in scheduler.get_jobs() if j.id.startswith("scheduled_scan_")] == ["scheduled_scan_nightly"]
+    finally:
+        scheduler.shutdown(wait=False)

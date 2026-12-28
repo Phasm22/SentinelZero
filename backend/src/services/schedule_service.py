@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 SCHEDULE_SETTINGS_FILE = 'scheduled_scans_settings.json'
 SCHEDULED_JOB_PREFIX = 'scheduled_scan_'
+SCHEDULE_JOBSTORE = 'memory'
 
 MAINTENANCE_JOB_IDS = {
     'xml_cleanup',
@@ -188,6 +189,10 @@ def register_nmap_jobs(scheduler, app, socketio, jobs: List[Dict[str, Any]]) -> 
             id=job_id,
             name=f'Scheduled {scan_type} Scan',
             replace_existing=True,
+            # The wrapper is a closure, which the SQLAlchemy (pickling) default
+            # jobstore rejects. The JSON settings file is the source of truth and
+            # is re-registered at startup, so an in-memory store loses nothing.
+            jobstore=SCHEDULE_JOBSTORE,
         )
         registered += 1
         print(f'[DEBUG] Scheduled scan job created: {job_id}')
