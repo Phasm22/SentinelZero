@@ -51,3 +51,34 @@ def test_get_latest_scan_id_returns_first_completed(monkeypatch):
     )
 
     assert agent._get_latest_scan_id() == 2
+
+
+def _run_scan_mode(monkeypatch, agent, result, post_ok):
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["agent.py", "--scan-id", "7"])
+    monkeypatch.setattr(agent, "_fetch_scan_analysis_context", lambda scan_id: {"scan_id": scan_id})
+    monkeypatch.setattr(agent, "analyze", lambda context, verbose=False: result)
+    monkeypatch.setattr(agent, "_post_scan_analyst", lambda *a, **k: post_ok)
+    try:
+        agent.main()
+    except SystemExit as exc:
+        return exc.code
+    return 0
+
+
+def test_scan_mode_exits_zero_when_analysis_stored(monkeypatch, capsys):
+    agent = _load_agent_module()
+    code = _run_scan_mode(monkeypatch, agent, {"verdict": "explain", "findings": [{}]}, True)
+    assert code == 0
+    assert "[agent] summary scan=7 verdict=explain findings=1 posted=True" in capsys.readouterr().err
+
+
+def test_scan_mode_fails_when_post_fails(monkeypatch):
+    agent = _load_agent_module()
+    assert _run_scan_mode(monkeypatch, agent, {"verdict": "explain"}, False) == 1
+
+
+def test_scan_mode_fails_on_unparseable_verdict(monkeypatch):
+    agent = _load_agent_module()
+    assert _run_scan_mode(monkeypatch, agent, {"verdict": "unknown"}, True) == 2

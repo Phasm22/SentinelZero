@@ -3,10 +3,10 @@
 # Must be run as root (uses systemctl, creates /etc directories).
 #
 # After install:
-#   1. Set ANTHROPIC_API_KEY in /etc/sentinel-agent/agent.env
+#   1. Set OPENAI_API_KEY in /etc/sentinel-agent/agent.env
 #   2. systemctl start sentinel-agent   (one-shot run)
 #      OR
-#      systemctl enable --now sentinel-agent.timer  (periodic, every 30 min)
+#      systemctl enable --now sentinel-agent.timer  (daily, 12:15 UTC)
 
 set -euo pipefail
 
@@ -58,7 +58,7 @@ EOF
     chmod 640 "${CONFIG_DIR}/agent.env"
     chown root:sentinel "${CONFIG_DIR}/agent.env"
     echo ""
-    echo "  ACTION REQUIRED: set ANTHROPIC_API_KEY in ${CONFIG_DIR}/agent.env"
+    echo "  ACTION REQUIRED: set OPENAI_API_KEY in ${CONFIG_DIR}/agent.env"
     echo ""
 else
     echo "==> ${CONFIG_DIR}/agent.env exists — preserving"
