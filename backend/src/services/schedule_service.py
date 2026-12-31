@@ -145,12 +145,20 @@ def register_nmap_jobs(scheduler, app, socketio, jobs: List[Dict[str, Any]]) -> 
             continue
 
         job_id = f'{SCHEDULED_JOB_PREFIX}{scan_config.get("id") or i}'
+        # A CronTrigger built here, rather than passed to add_job as 'cron' plus
+        # kwargs, does not inherit the scheduler's timezone: APScheduler falls back
+        # to the *host's* local zone. The backend host runs on Etc/UTC, so an hour
+        # the UI calls 3 fired at 03:00 UTC — 8pm Mountain — while the maintenance
+        # jobs, which do use the kwargs form, ran at 03:00 Mountain. Taking the
+        # zone from the scheduler keeps the one meaning of "3" everywhere and
+        # follows DST.
         trigger = CronTrigger(
             minute=scan_config.get('minute', '0'),
             hour=scan_config.get('hour', '0'),
             day=scan_config.get('day', '*'),
             month=scan_config.get('month', '*'),
             day_of_week=scan_config.get('dayOfWeek', '*'),
+            timezone=getattr(scheduler, 'timezone', None),
         )
         scan_type = scan_config['scanType']
         scheduled_network = scan_config.get('targetNetwork') or '172.16.0.0/22'

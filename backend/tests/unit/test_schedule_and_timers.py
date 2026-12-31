@@ -1,5 +1,9 @@
 """Unit tests for schedule_service migration and hunter_timers."""
+from datetime import datetime, timezone
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pytest
 
 from src.services import hunter_timers, schedule_service
 
@@ -125,5 +129,66 @@ def test_register_nmap_jobs_works_with_real_persistent_scheduler(tmp_path):
         # Re-registering (the POST route, or a restart's hydrate) replaces, not duplicates.
         assert schedule_service.register_nmap_jobs(scheduler, app, None, jobs) == 1
         assert [j.id for j in scheduler.get_jobs() if j.id.startswith("scheduled_scan_")] == ["scheduled_scan_nightly"]
+    finally:
+        scheduler.shutdown(wait=False)
+
+
+@pytest.mark.parametrize('zone', ['America/Denver', 'Asia/Tokyo'])
+def test_scheduled_scan_hour_follows_the_scheduler_timezone(zone):
+    """An hour in the schedule means that hour in the scheduler's zone.
+
+    A hand-built CronTrigger does not inherit the scheduler's timezone — APScheduler
+    falls back to the host's local zone — so on the UTC backend host the nightly
+    "3" fired at 03:00 UTC, 8pm Mountain. Two zones are checked because the host
+    running the tests can only be one of them, so the old behaviour fails here on
+    any machine.
+    """
+    from apscheduler.jobstores.memory import MemoryJobStore
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from flask import Flask
+
+    scheduler = BackgroundScheduler(jobstores={'memory': MemoryJobStore()}, timezone=zone)
+    scheduler.start()
+    try:
+        app = Flask(__name__)
+        app.extensions['scan_runtime'] = object()
+        assert schedule_service.register_nmap_jobs(scheduler, app, None, [{
+            'id': 'nightly', 'enabled': True, 'scanType': 'Full TCP',
+            'targetNetwork': '172.16.0.0/22', 'minute': '0', 'hour': '3',
+            'day': '*', 'month': '*', 'dayOfWeek': '*',
+        }]) == 1
+
+        job = scheduler.get_job('scheduled_scan_nightly')
+        assert str(job.trigger.timezone) == zone
+    finally:
+        scheduler.shutdown(wait=False)
+
+
+def test_nightly_three_am_is_mountain_and_follows_dst():
+    """3am Mountain is 10:00 UTC in winter and 09:00 UTC under DST."""
+    from flask import Flask
+    from src.config import scheduler as scheduler_config
+
+    scheduler = scheduler_config.init_scheduler(jobs_db_path=':memory:')
+    try:
+        app = Flask(__name__)
+        app.extensions['scan_runtime'] = object()
+        schedule_service.register_nmap_jobs(scheduler, app, None, [{
+            'id': 'nightly', 'enabled': True, 'scanType': 'Full TCP',
+            'targetNetwork': '172.16.0.0/22', 'minute': '0', 'hour': '3',
+            'day': '*', 'month': '*', 'dayOfWeek': '*',
+        }])
+        trigger = scheduler.get_job('scheduled_scan_nightly').trigger
+
+        mountain = ZoneInfo('America/Denver')
+        winter = trigger.get_next_fire_time(
+            None, datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc))
+        summer = trigger.get_next_fire_time(
+            None, datetime(2027, 7, 15, 12, 0, tzinfo=timezone.utc))
+
+        assert winter.astimezone(timezone.utc).hour == 10
+        assert summer.astimezone(timezone.utc).hour == 9
+        assert winter.astimezone(mountain).hour == 3
+        assert summer.astimezone(mountain).hour == 3
     finally:
         scheduler.shutdown(wait=False)
