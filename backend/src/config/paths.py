@@ -24,14 +24,27 @@ def get_scans_dir() -> Path:
     return path
 
 
-def make_scan_xml_filename(scan_type_normalized: str, timestamp: str) -> str:
+def make_scan_xml_filename(
+    scan_type_normalized: str, timestamp: str, scan_id: int | str | None = None
+) -> str:
+    """Name for a scan's nmap XML.
+
+    The timestamp alone is minute-resolution, so two scans of one type started in
+    the same minute used to be handed the same path and nmap wrote both runs into
+    it, leaving XML that no parser accepts. `scan_id` makes the name unique; it
+    stays optional so an artifact with no scan row (pre-discovery, uploads) keeps
+    its old name, and so `_scan_type_from_filename` still recognises the prefix.
+    """
     safe_type = scan_type_normalized.replace(" ", "_")
-    return f"{safe_type}_{timestamp}.xml"
+    suffix = f"_{scan_id}" if scan_id is not None else ""
+    return f"{safe_type}_{timestamp}{suffix}.xml"
 
 
-def make_scan_xml_path(scan_type_normalized: str, timestamp: str) -> tuple[str, Path]:
+def make_scan_xml_path(
+    scan_type_normalized: str, timestamp: str, scan_id: int | str | None = None
+) -> tuple[str, Path]:
     """Return (stored_path, absolute_path) for a new scan XML artifact."""
-    filename = make_scan_xml_filename(scan_type_normalized, timestamp)
+    filename = make_scan_xml_filename(scan_type_normalized, timestamp, scan_id)
     absolute = get_scans_dir() / filename
     scans_dir = get_scans_dir()
     if scans_dir == _BACKEND_ROOT / "scans":

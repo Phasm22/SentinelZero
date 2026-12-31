@@ -243,9 +243,17 @@ def create_app(test_config=None):
     app.extensions['whats_up_monitor'] = get_whats_up_monitor()
 
     sensor_service.bind_app(app)
-    scheduler = init_scheduler() if not app.config.get('TESTING') else None
+    # `scheduler` is a module global, so a second create_app() in one process
+    # would otherwise start a second scheduler and double every job it holds.
+    scheduler_already_running = scheduler is not None and getattr(scheduler, 'running', False)
+    if app.config.get('TESTING'):
+        scheduler = None
+    elif scheduler_already_running:
+        print('[INFO] Scheduler already running in this process — not starting a second one.')
+    else:
+        scheduler = init_scheduler()
     try:
-        if scheduler:
+        if scheduler and not scheduler_already_running:
             scheduler.add_job(
                 scheduled_cleanup_job,
                 'cron',
@@ -314,7 +322,7 @@ def create_app(test_config=None):
         print(f'[WARN] Failed to schedule cleanup job: {e}')
 
     try:
-        if scheduler:
+        if scheduler and not scheduler_already_running:
             hydrated = schedule_service.hydrate_scheduled_scans(scheduler, app, socketio)
             print(f'[INFO] Hydrated {hydrated} scheduled nmap scan job(s)')
     except Exception as e:
@@ -456,7 +464,12 @@ def create_app(test_config=None):
 
 def main():
     """Main entry point"""
-    app = create_app()
+    # Serve the module-level `app` built below — do NOT call create_app() again.
+    # Running `python app.py` executes that module-level call too, so a second
+    # one here gave the process two applications and two BackgroundSchedulers on
+    # the same cron. Every scheduled scan then started twice, seven milliseconds
+    # apart, and both nmap runs wrote the one -oX file for that scan type and
+    # hour, so the XML they produced together never parsed.
     bind_host = os.environ.get('SENTINEL_BIND_HOST', '0.0.0.0')
     bind_port_raw = os.environ.get('SENTINEL_BIND_PORT', '5000')
     try:
