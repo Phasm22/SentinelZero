@@ -86,6 +86,19 @@ def _model_for(role: str = "default") -> str:
     return os.environ.get("OLLAMA_MODEL", "qwen2.5:14b") if local else MODEL
 
 
+# Token totals for this process, printed in the run summary line (telemetry).
+_USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+
+
+def _count_usage(resp):
+    _USAGE["calls"] += 1
+    u = getattr(resp, "usage", None)
+    if u is not None:
+        _USAGE["prompt_tokens"] += getattr(u, "prompt_tokens", 0) or 0
+        _USAGE["completion_tokens"] += getattr(u, "completion_tokens", 0) or 0
+    return resp
+
+
 def _chat_create(client: OpenAI, *, model: str, messages: list, tools=None,
                  tool_choice=None, want_json: bool = False):
     """Wrap chat.completions.create with optional JSON-object structured output.
@@ -100,13 +113,13 @@ def _chat_create(client: OpenAI, *, model: str, messages: list, tools=None,
         kwargs["tool_choice"] = tool_choice or "auto"
     if want_json:
         try:
-            return client.chat.completions.create(
+            return _count_usage(client.chat.completions.create(
                 response_format={"type": "json_object"}, **kwargs
-            )
+            ))
         except Exception as exc:  # provider doesn't support structured output
             print(f"[agent] response_format unsupported ({exc}); retrying plain",
                   file=sys.stderr)
-    return client.chat.completions.create(**kwargs)
+    return _count_usage(client.chat.completions.create(**kwargs))
 
 # ── Tool implementations ───────────────────────────────────────────────────────
 
@@ -1211,8 +1224,8 @@ def analyze_synthesis(payload: dict, verbose: bool = False) -> dict:
     return {"stories": [], "error": f"Exceeded {max_turns} tool-use rounds without concluding"}
 
 
-def _post_scan_analyst(scan_id: int, result: dict, source: str = "timer") -> None:
-    """Persist scan-level narrative to SentinelZero backend."""
+def _post_scan_analyst(scan_id: int, result: dict, source: str = "timer") -> bool:
+    """Persist scan-level narrative to SentinelZero backend. Returns True if stored."""
     body = {
         "source": source,
         "verdict": result.get("verdict"),
@@ -1227,8 +1240,10 @@ def _post_scan_analyst(scan_id: int, result: dict, source: str = "timer") -> Non
             timeout=30,
         )
         r.raise_for_status()
+        return True
     except Exception as exc:
         print(f"[agent] scan-analyst POST failed for scan {scan_id}: {exc}", file=sys.stderr)
+        return False
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
@@ -1298,7 +1313,7 @@ def _fetch_scan_analysis_context(scan_id: int) -> dict:
     }
 
 
-def _get_latest_scan_id() -> int:
+def _get_latest_scan_id() -> int | None:
     r = _http.get(f"{BASE_URL}/api/scans", timeout=10)
     r.raise_for_status()
     data  = r.json()
@@ -1306,7 +1321,7 @@ def _get_latest_scan_id() -> int:
     for s in scans:
         if s.get("status") == "complete":
             return s["id"]
-    raise SystemExit("No completed scans found.")
+    return None
 
 
 def main() -> None:
@@ -1325,6 +1340,13 @@ def main() -> None:
         help="Do not POST scan analyst result to backend (stdout only)",
     )
     args = p.parse_args()
+
+    latest_scan_id = None
+    if args.latest:
+        latest_scan_id = _get_latest_scan_id()
+        if latest_scan_id is None:
+            print("[agent] No completed scans found; nothing to analyze.")
+            return
 
     if not _local_mode() and not os.environ.get("OPENAI_API_KEY"):
         print("error: OPENAI_API_KEY is not set (check /etc/sentinel-agent/agent.env)", file=sys.stderr)
@@ -1349,12 +1371,13 @@ def main() -> None:
         scan_id = context.get("scan_id")
         result = analyze(context, verbose=args.verbose)
         print(json.dumps(result, indent=2))
+        posted = None
         if scan_id and not args.no_post:
-            _post_scan_analyst(int(scan_id), result, source="cli")
-        return
+            posted = _post_scan_analyst(int(scan_id), result, source="cli")
+        sys.exit(_finish(scan_id, result, posted))
 
     if args.latest:
-        scan_id = _get_latest_scan_id()
+        scan_id = latest_scan_id
         source = "timer"
     else:
         scan_id = args.scan_id
@@ -1363,8 +1386,32 @@ def main() -> None:
     context = _fetch_scan_analysis_context(scan_id)
     result = analyze(context, verbose=args.verbose)
     print(json.dumps(result, indent=2))
+    posted = None
     if not args.no_post:
-        _post_scan_analyst(scan_id, result, source=source)
+        posted = _post_scan_analyst(scan_id, result, source=source)
+    sys.exit(_finish(scan_id, result, posted))
+
+
+def _finish(scan_id, result: dict, posted) -> int:
+    """One summary line for the journal; non-zero when the run produced nothing usable.
+
+    Exit 1 = the result was not stored (POST failed), exit 2 = the model gave no
+    parseable verdict ("unknown": unparseable JSON or out of tool rounds). Either way
+    the unit fails, so a watcher sees it instead of a silent exit 0.
+    """
+    verdict = result.get("verdict")
+    print(
+        f"[agent] summary scan={scan_id} verdict={verdict} "
+        f"findings={len(result.get('findings') or [])} posted={posted} "
+        f"model={_model_for()} calls={_USAGE['calls']} "
+        f"prompt_tokens={_USAGE['prompt_tokens']} completion_tokens={_USAGE['completion_tokens']}",
+        file=sys.stderr,
+    )
+    if posted is False:
+        return 1
+    if verdict == "unknown":
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

@@ -592,7 +592,7 @@ def run_nmap_scan(scan_id, scan_type, security_settings=None, socketio=None, app
             # Accept common aliases for discovery scans
             if scan_type_normalized in ('discovery', 'discover', 'host discovery'):
                 scan_type_normalized = 'discovery scan'
-            stored_xml_path, absolute_xml_path = make_scan_xml_path(scan_type_normalized, now)
+            stored_xml_path, absolute_xml_path = make_scan_xml_path(scan_type_normalized, now, scan_id)
             xml_path = str(absolute_xml_path)
             try:
                 get_scans_dir()

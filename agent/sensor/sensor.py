@@ -33,11 +33,14 @@ def _load_collectors():
     from collectors.processes import collect_processes
     from collectors.auth import collect_auth
     from collectors.services import collect_services
+    from collectors.containers import collect_containers
     COLLECTOR_MAP['system'] = collect_system
     COLLECTOR_MAP['connections'] = collect_connections
     COLLECTOR_MAP['processes'] = collect_processes
     COLLECTOR_MAP['auth'] = collect_auth
     COLLECTOR_MAP['services'] = collect_services
+    # Returns [] where docker is absent, so one sensor build fits every host.
+    COLLECTOR_MAP['containers'] = collect_containers
     try:
         from role_modules.proxmox import collect_proxmox
         COLLECTOR_MAP['proxmox'] = collect_proxmox

@@ -108,3 +108,88 @@ def test_prune_old_telemetry_vacuums_when_rows_deleted(app, monkeypatch):
         deleted = sensor_service.prune_old_telemetry(days=7)
         assert deleted == 1
         assert vacuum_calls['count'] == 1
+
+
+
+def test_scheduled_prune_runs_in_app_context_and_is_serializable(app):
+    """APScheduler runs jobs on bare worker threads and persists them by import path:
+    the raw job must fail there, the scheduled entry point must work and serialize."""
+    import threading
+    from apscheduler.util import obj_to_ref, ref_to_obj
+
+    def run_in_thread(fn, **kwargs):
+        out = {}
+
+        def target():
+            try:
+                out['value'] = fn(**kwargs)
+            except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                out['error'] = exc
+        t = threading.Thread(target=target)
+        t.start()
+        t.join(timeout=30)
+        return out
+
+    with app.app_context():
+        db.session.add(SensorAgent(agent_id='ctx-agent', hostname='ctx', host_ip='10.9.9.9'))
+        db.session.add(SensorTelemetry(
+            agent_id='ctx-agent',
+            collected_at=datetime.utcnow() - timedelta(days=30),
+            received_at=datetime.utcnow() - timedelta(days=30),
+            collectors_json='{}',
+        ))
+        db.session.commit()
+
+    raw = run_in_thread(sensor_service.prune_old_telemetry, days=7)
+    assert isinstance(raw.get('error'), RuntimeError)
+
+    for job in (sensor_service.scheduled_prune_old_telemetry, sensor_service.scheduled_vacuum_database):
+        assert ref_to_obj(obj_to_ref(job)) is job
+
+    sensor_service.bind_app(app)
+    scheduled = run_in_thread(sensor_service.scheduled_prune_old_telemetry)
+    assert 'error' not in scheduled, scheduled.get('error')
+    assert scheduled['value'] == 1
+
+
+def test_down_and_flapping_containers_reach_the_signal_context(app):
+    with app.app_context():
+        db.session.add(SensorAgent(agent_id='tj-server', hostname='tj-server'))
+        db.session.add(SensorTelemetry(
+            agent_id='tj-server',
+            collected_at=datetime.utcnow(),
+            collectors_json=json.dumps({'containers': [
+                {'name': 'pihole-backup', 'state': 'exited', 'status': 'Exited (0) 3 days ago',
+                 'exit_code': 0, 'finished_at': '2026-12-14T02:11:00Z', 'restart_count': 0},
+                {'name': 'homebridge', 'state': 'running', 'status': 'Up 2 days', 'restart_count': 7},
+                {'name': 'plex', 'state': 'running', 'status': 'Up 9 days', 'restart_count': 0},
+            ]}),
+        ))
+        db.session.commit()
+
+        containers = sensor_service.get_containers(db, 'tj-server')
+        assert len(containers) == 3
+
+        down = sensor_service.get_down_containers(db, 'tj-server')
+        assert [c['name'] for c in down] == ['pihole-backup']
+        assert down[0]['finished_at'] == '2026-12-14T02:11:00Z'
+
+        ctx = sensor_service.get_endpoint_security_context(db, 'tj-server')
+        assert ctx['containers_not_running'][0]['name'] == 'pihole-backup'
+        assert ctx['containers_restarting'] == [{'name': 'homebridge', 'restart_count': 7}]
+
+
+def test_container_signals_are_absent_on_a_host_without_docker(app):
+    with app.app_context():
+        db.session.add(SensorAgent(agent_id='opsbox', hostname='opsbox'))
+        db.session.add(SensorTelemetry(
+            agent_id='opsbox',
+            collected_at=datetime.utcnow(),
+            collectors_json=json.dumps({'containers': [], 'services': []}),
+        ))
+        db.session.commit()
+
+        assert sensor_service.get_containers(db, 'opsbox') == []
+        ctx = sensor_service.get_endpoint_security_context(db, 'opsbox')
+        assert 'containers_not_running' not in ctx
+        assert 'containers_restarting' not in ctx

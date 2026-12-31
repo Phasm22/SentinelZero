@@ -1,12 +1,15 @@
 [Unit]
-Description=SentinelZero Analysis Agent — periodic scan analysis
+Description=SentinelZero Analysis Agent — daily re-analysis of the latest scan
 After=sentinelzero.service
 
 [Timer]
-# Run 5 minutes after boot (let the backend settle), then every 30 minutes
-OnBootSec=5min
-OnUnitActiveSec=30min
-# Also fire 2 minutes after each scan completes (via systemd-notify or manual trigger)
+# Each new scan is already analyzed by the backend right after it completes
+# (agent_service.run_ai_pipeline -> scan analyst). This timer only refreshes the
+# latest scan's analysis with current sensor context, so once a day is enough;
+# every 30 min re-analyzed the same scan 48x/day for nothing.
+# 12:15 UTC = 05:15 Mountain, after the nightly scans.
+OnCalendar=*-*-* 12:15:00 UTC
+RandomizedDelaySec=10min
 Unit=sentinel-agent.service
 Persistent=true
 
